@@ -147,6 +147,25 @@ def test_tmux_versions_are_compared_as_versions(home, have, need_, ok):
     assert (run.returncode == 0) is ok
 
 
+@pytest.mark.parametrize(("version", "backports", "listed", "warned"), [
+    ("", True, True, False),        # a fresh Debian box: the packages step brings 3.5a first
+    ("", False, False, False),
+    ("3.5a", True, True, False),
+    ("3.4", False, False, True),    # Ubuntu 24.04: no newer tmux to be had; a warning, not a stop
+    ("3.7c", True, False, False),
+])
+def test_the_tmux_step_is_listed_only_where_a_newer_tmux_can_be_had(home, version, backports,
+                                                                    listed, warned):
+    code = (
+        f'tmux_version() {{ printf %s "{version}"; }}; '
+        f'tmux_backports() {{ {"true" if backports else "false"}; }}; '
+        'row_tmux >/dev/null; echo "$?|$TMUX_WARN"'
+    )
+    rc, _, warning = source(code, home=home).stdout.strip().partition("|")
+    assert (rc == "1") is listed
+    assert bool(warning) is warned
+
+
 def test_the_box_is_named_by_distrobox(home):
     assert source("box_name", home=home, env={"CONTAINER_ID": "sessionkit"}).stdout == "sessionkit"
 

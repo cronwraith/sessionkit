@@ -371,8 +371,10 @@ row_tmux() {
     v=$(tmux_version)
     if [[ -z "$v" ]]; then
         say "🪟 tmux $TMUX_MIN or newer: $(missing "no tmux yet")"
-        tmux_backports
-        return
+        # Where backports can bring $TMUX_MIN the step is listed, and looks
+        # again once the packages step has installed this system's tmux.
+        if tmux_backports; then return 1; fi
+        return 0
     fi
     if version_at_least "$v" "$TMUX_MIN"; then
         say "🪟 tmux $TMUX_MIN or newer: $(found found), $v"
@@ -692,7 +694,7 @@ fix_speech() {
     fi
 }
 do_speech() {
-    local uv venv=$SPEECH_HOME/venv changed=no plist tmp waited=0 was
+    local uv venv=$SPEECH_HOME/venv changed=no plist tmp was
     uv=$(kit_tool uv) || return 1
     plist=$(speech_plist)
     was=$(launchctl_pid "$SPEECH_LABEL")
@@ -760,6 +762,11 @@ PY
     else
         "$BIN/launchctl" kickstart "gui/$UID/$SPEECH_LABEL" </dev/null || return 1
     fi
+    wait_for_speech
+}
+
+wait_for_speech() {
+    local waited=0
     printf '⏳ waiting for the speech server to load its models'
     until speech_answers; do
         if ((waited >= SPEECH_WAIT_S)); then
@@ -972,6 +979,10 @@ do_unit() {
     mkdir -p "$(dirname "$UNIT_PATH")" || return 1
     unit_text >"$UNIT_PATH" || return 1
     if host_systemctl daemon-reload && host_systemctl enable --now "$UNIT"; then
+        # The unit's supervisor takes over from the one this run started, and
+        # every job starts again: wait for the speech server before the checks.
+        sleep 3
+        [[ "$SPEECH" == yes ]] && wait_for_speech
         return 0
     fi
     # The file is in place; enabling it is left to the end screen.
