@@ -1,0 +1,15 @@
+--- a/src/sessiontools/pane_state_agent.py
++++ b/src/sessiontools/pane_state_agent.py
+@@ -125,7 +125,11 @@
+ 
+ 
+ def _macos() -> bool:
+-    return sys.platform == "darwin"
++    """Can the agent's job be installed here? macOS, or Linux with a
++    `launchctl` on PATH (the Linux port's shim, which runs the job under its
++    own supervisor)."""
++    return sys.platform == "darwin" or (
++        sys.platform.startswith("linux") and shutil.which("launchctl") is not None)
+ 
+ 
+ def _home(env: Mapping[str, str] | None = None) -> Path:

@@ -1,0 +1,57 @@
+--- a/src/sessionmail/postfix/vmailbox-gen
++++ b/src/sessionmail/postfix/vmailbox-gen
+@@ -976,6 +976,14 @@
+ # list` skipped it. Returns non-zero only when it could not LOOK: no sidecar
+ # directory, or `ps` failing - never for "nobody is live".
+ #
++# On Linux Claude Code writes procStart as the process's start in clock ticks
++# since boot (bare digits, field 22 of /proc/<pid>/stat), not as a ctime. That
++# form becomes `btime + ticks / CLK_TCK`, the rule procps uses to print
++# `lstart`, so it lands on the second `ps` shows (sessiontools' procs.py reads
++# it the same way). Only the SIDECAR's value is read like this; the `ps` side
++# is always a ctime. With no boot time to add (no /proc/stat) a digits value
++# is not provably live, and its session is left out.
++#
+ # Claude Code rewrites its sidecars IN PLACE (truncate, then write), so a
+ # read can land on an empty or half-written file. Such a session used to be
+ # dropped from this run silently, and every row it had - its seat row and its
+@@ -1001,10 +1009,10 @@
+ sidecar_parse() {
+   jq -c 'select(type=="object")
+          | {pid: (.pid | tostring), sid: (.sessionId // ""),
+-            agent: (.agent // ""), start: (.procStart // "")}' "$1" 2>/dev/null
++            agent: (.agent // ""), start: (.procStart // "" | tostring)}' "$1" 2>/dev/null
+ }
+ live_sessions_json() {
+-  local f ps_tab cars
++  local f ps_tab cars btime hz
+   [ -d "$SIDECAR_DIR" ] || return 2
+   ps_tab="$(LC_ALL=C TZ=UTC ps -axo pid=,lstart= 2>/dev/null)" || return 2
+   [ -n "$ps_tab" ] || return 2
+@@ -1012,16 +1020,24 @@
+             [ -f "$f" ] || continue
+             sidecar_read "$f"
+           done)"
+-  printf '%s\n' "$cars" | jq -s -c --arg ps "$ps_tab" '
++  btime="$(awk '$1 == "btime" { print $2; exit }' /proc/stat 2>/dev/null)" || btime=""
++  case "$btime" in ''|*[!0-9]*) btime=null ;; esac
++  hz="$(getconf CLK_TCK 2>/dev/null)" || hz=""
++  case "$hz" in ''|*[!0-9]*|0) hz=100 ;; esac
++  printf '%s\n' "$cars" | jq -s -c --arg ps "$ps_tab" --argjson btime "$btime" --argjson hz "$hz" '
+     def epoch: try (gsub(" +"; " ") | sub("^ | $"; ""; "g")
+                     | strptime("%a %b %d %H:%M:%S %Y") | mktime) catch null;
++    def sidecar_epoch: if test("^[0-9]{1,20}$")
++                       then (if $btime == null then null
++                             else ($btime + ((tonumber / $hz) | floor)) end)
++                       else epoch end;
+     ([ $ps | split("\n")[]
+        | capture("^\\s*(?<pid>[0-9]+)\\s+(?<start>.*\\S)\\s*$")? ]
+      | map({key: .pid, value: (.start | epoch)}) | from_entries) as $started
+     | [ .[]
+         | select(.sid != "" and .start != "")
+         | ($started[.pid] // null) as $t
+-        | (.start | epoch) as $s
++        | (.start | sidecar_epoch) as $s
+         | select($t != null and $s != null and (($t - $s) | fabs) <= 2)
+         | {session_id: .sid, agent: .agent} ]'
+ }

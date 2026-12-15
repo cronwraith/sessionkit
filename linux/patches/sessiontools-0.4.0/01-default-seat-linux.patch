@@ -1,0 +1,48 @@
+--- a/src/sessiontools/start/default_seat.py
++++ b/src/sessiontools/start/default_seat.py
+@@ -194,12 +194,13 @@
+ 
+ #: What a session that does not hold the seat loses: phone's own wording.
+ WILL_NOT_HEAR = "so this session will NOT hear Delta messages or calls"
+-#: Why the seat is macOS-only for now, in the LINUX lines.
+-NO_LINUX_YET = "sessionmail cannot yet read Linux start times"
++#: Why the seat cannot hear on any other platform, in the LINUX lines.
++NO_LINUX_YET = "sessionmail cannot read this platform's start times"
+ 
+-#: The platform the seat can hear on, until sessionmail can read Linux
+-#: start times.
+-HEARING_PLATFORM = "darwin"
++#: The platforms the seat can hear on: sessionmail reads a session's start
++#: time as macOS writes it (a ctime) and as Linux writes it (clock ticks
++#: since boot).
++HEARING_PLATFORMS = ("darwin", "linux")
+ 
+ #: A claim's `via`: how the launch that wrote it came to hold the seat. It
+ #: is for the reader only; nothing decides on it but the no-id wording.
+@@ -266,7 +267,7 @@
+     """The gates in order: the platform, then the box. The first that fails
+     decides; nothing after it runs."""
+     platform = current_platform() if platform is None else platform
+-    if platform != HEARING_PLATFORM:
++    if not platform.startswith(HEARING_PLATFORMS):
+         return Gate(False, "LINUX")
+     return box_gate(seat, environ, run=run)
+ 
+@@ -395,7 +396,7 @@
+ def gate_line(seat: str, failed: Gate) -> str:
+     """The bare line for a failed gate: `LINUX`, `NO_BOX` or `UNBOXED`."""
+     if failed.failed == "LINUX":
+-        return (f"starting plain: the default seat {seat} is macOS-only for now: "
++        return (f"starting plain: the default seat {seat} is for macOS and Linux only: "
+                 f"{NO_LINUX_YET}, {WILL_NOT_HEAR}")
+     if failed.failed == "NO_BOX":
+         return (f"starting plain: box {seat} is missing, {WILL_NOT_HEAR}; "
+@@ -435,7 +436,7 @@
+     head = (f"this session is {seat} and holds the default seat, but cannot hear yet"
+             if holds else f"this session is {seat}")
+     if failed.failed == "LINUX":
+-        return (f"{head}: the default seat {seat} is macOS-only for now: "
++        return (f"{head}: the default seat {seat} is for macOS and Linux only: "
+                 f"{NO_LINUX_YET}, {WILL_NOT_HEAR}")
+     return f"{head}: box {seat} is missing, {WILL_NOT_HEAR}; repair: message setup --box {seat}"
+ 
