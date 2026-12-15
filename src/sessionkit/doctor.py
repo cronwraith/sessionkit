@@ -20,6 +20,15 @@ the package that owns the state:
 Each import is guarded: a family release that moves one reads `not checked`
 and the run goes on. tests/test_doctor.py pins the imports against uv.lock.
 
+On Linux there is a second installer, and the same rule. The Linux port
+(the `linux` folder of the repository) is not in the wheel: its installer,
+`linux/install.sh`, notes the checkout it ran from in
+`~/.config/sessionkit-linux/source`. Where that note is, on Linux, the doctor
+runs that checkout's `linux/install.sh --check` in place of the Mac's script,
+and adds its own four rows as it does on a Mac. With no note it is the Mac's
+doctor, as before: a Linux system the port was never installed on is told it
+is not a Mac by the Mac's script.
+
 It writes nothing and starts and stops nothing. The only network it reaches
 itself is the speech server on 127.0.0.1:8890, which the installer probes,
 and its brew reads download nothing. The tools it asks may use their own
@@ -33,6 +42,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +75,42 @@ def script_path() -> Path:
 def bash() -> str | None:
     """A fresh Mac's own bash first: the script is written for bash 3.2."""
     return "/bin/bash" if Path("/bin/bash").exists() else shutil.which("bash")
+
+
+# Where the Linux port's installer notes its checkout, under the home folder.
+LINUX_SOURCE_NOTE = (".config", "sessionkit-linux", "source")
+# What the Linux port's own checker is, for a note that names a checkout that
+# has moved: the doctor cannot find it, and the person can.
+LINUX_CHECK = "bash linux/install.sh --check"
+
+
+def linux_script(env: Mapping[str, str]) -> Path | None:
+    """The Linux port's installer, `linux/install.sh` in the checkout its
+    note names. None off Linux, and on a Linux system where the port's
+    installer never ran: there the doctor is the Mac's, unchanged."""
+    if not sys.platform.startswith("linux"):
+        return None
+    home = env.get("HOME")
+    if not home:
+        return None
+    try:
+        root = Path(home, *LINUX_SOURCE_NOTE).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not root:
+        return None
+    return Path(root) / "linux" / "install.sh"
+
+
+def kit_first(env: Mapping[str, str]) -> Mapping[str, str]:
+    """ENV with ~/.local/bin first on its PATH. On Debian /usr/bin/pager is
+    the system's own, not the kit's mail pager: the rows must ask the kit's."""
+    home = env.get("HOME")
+    if not home:
+        return env
+    own = os.path.join(home, ".local", "bin")
+    rest = [p for p in (env.get("PATH") or "").split(os.pathsep) if p and p != own]
+    return {**env, "PATH": os.pathsep.join([own, *rest])}
 
 
 # --- The rows the installer never checks -------------------------------------
@@ -287,13 +333,21 @@ def run(
     script or a required row of the doctor's says missing; else 0."""
     env = os.environ if env is None else env
     sh = bash()
-    script = script_path()
+    linux = linux_script(env)
+    script = script_path() if linux is None else linux
     if sh is None or not script.is_file():
         what = "no bash on the PATH" if sh is None else f"no install.sh at {script}"
+        if linux is not None:
+            echo(f"sessionkit doctor: cannot check this system: {what}.")
+            echo("The Linux port's checker is in its checkout. From that folder:")
+            echo(f"    {LINUX_CHECK}")
+            return EXIT_CANNOT
         echo(f"sessionkit doctor: cannot check this Mac: {what}.")
         echo("Check it with the installer itself instead:")
         echo(f"    {CHECK_ONE_LINER}")
         return EXIT_CANNOT
+    if linux is not None:
+        env = kit_first(env)
     argv = [sh, str(script), "--check"] + (["--no-speech"] if no_speech else [])
     with subprocess.Popen(
         argv,

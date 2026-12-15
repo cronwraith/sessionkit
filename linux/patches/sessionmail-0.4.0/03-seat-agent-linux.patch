@@ -1,0 +1,60 @@
+--- a/src/sessionmail/_launchd.py
++++ b/src/sessionmail/_launchd.py
+@@ -161,7 +161,16 @@
+ 
+ 
+ def launchctl_path(env: Mapping[str, str]) -> str:
+-    return env.get(LAUNCHCTL_VAR) or DEFAULT_LAUNCHCTL
++    """The seam's, else /bin/launchctl. On Linux there is no /bin/launchctl:
++    the kit's port puts a stand-in on PATH, and that one is taken."""
++    given = env.get(LAUNCHCTL_VAR)
++    if given:
++        return given
++    if sys.platform.startswith("linux") and not os.path.exists(DEFAULT_LAUNCHCTL):
++        found = shutil.which("launchctl", path=env.get("PATH") or os.defpath)
++        if found:
++            return found
++    return DEFAULT_LAUNCHCTL
+ 
+ 
+ def launchctl(env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess:
+@@ -200,10 +209,17 @@
+     return str(_settings.seat_keys_dir({**env, "HOME": home}))
+ 
+ 
+-def _check_platform() -> None:
+-    if sys.platform != "darwin":
+-        raise Refused(f"launchd only: this is {sys.platform}, not macOS; run "
+-                      f"`{PROG} ADDRESS [SOCKET]` under your own service manager")
++def _check_platform(env: Mapping[str, str] | None = None) -> None:
++    """macOS, or Linux with a launchctl to call: the kit's Linux port ships a
++    stand-in that keeps the same plists. Anywhere else there is no launchd."""
++    if sys.platform == "darwin":
++        return
++    env = os.environ if env is None else env
++    if sys.platform.startswith("linux") and os.path.exists(launchctl_path(env)):
++        return
++    raise Refused(f"launchd only: this is {sys.platform}, not macOS, and no launchctl "
++                  f"stand-in is on PATH; run `{PROG} ADDRESS [SOCKET]` under your own "
++                  "service manager")
+ 
+ 
+ def _check_address(address: str) -> None:
+@@ -221,7 +237,7 @@
+ 
+ def plan(address: str, socket: str | None, env: Mapping[str, str]) -> Job:
+     """The job for ADDRESS, every install check made; nothing is written."""
+-    _check_platform()
++    _check_platform(env)
+     _check_address(address)
+     home = _home(env)
+     sm_home = _sessionmail_home(env, home)
+@@ -490,7 +506,7 @@
+ 
+ 
+ def _uninstall(address: str, env: Mapping[str, str], err: IO[str]) -> int:
+-    _check_platform()
++    _check_platform(env)
+     _check_address(address)
+     home = _home(env)
+     label = label_for(address)

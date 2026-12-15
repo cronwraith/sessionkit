@@ -66,7 +66,8 @@ def test_list_names_each_package_and_its_patches():
         capture_output=True, text=True, check=True,
     ).stdout
     listed = {line.split("\t")[0]: line.split("\t")[2].split() for line in out.splitlines()}
-    assert listed["sessionmail"] == ["01-linux-watch.patch", "02-vmailbox-gen-procstart.patch"]
+    assert listed["sessionmail"] == ["01-linux-watch.patch", "02-vmailbox-gen-procstart.patch",
+                                     "03-seat-agent-linux.patch"]
     assert set(listed) == {name for name, _, _, _ in sources()}
 
 
@@ -270,6 +271,36 @@ def test_the_phone_bot_installs_where_a_launchctl_answers(patched, platform, lau
 
 
 # --- sessionvoice: the keeper's live-call check --------------------------------
+
+
+@linux_only
+def test_a_seat_agent_installs_where_a_launchctl_stands_in(patched, tmp_path):
+    """`message seat agent --install` (the phone bot's install runs it) is a
+    launchd job. Linux has no /bin/launchctl: the stand-in on PATH is taken,
+    and with none the refusal still says there is no launchd here."""
+    if os.path.exists("/bin/launchctl"):
+        pytest.skip("this system has a /bin/launchctl of its own")
+    stand_in = tmp_path / "bin" / "launchctl"
+    stand_in.parent.mkdir()
+    stand_in.write_text("#!/bin/sh\nexit 0\n")
+    stand_in.chmod(0o755)
+    code = textwrap.dedent("""
+        import sys
+        from sessionmail import _launchd as l
+        for env in ({"PATH": sys.argv[1]}, {"PATH": "/nowhere"},
+                    {"PATH": "/nowhere", "SESSIONMAIL_LAUNCHCTL": sys.argv[2]}):
+            try:
+                l._check_platform(env)
+                print(l.launchctl_path(env), "ok")
+            except l.Refused as refused:
+                print(l.launchctl_path(env), "refused:", str(refused)[:12])
+    """)
+    run = run_python(patched["sessionmail"], code, str(stand_in.parent), str(stand_in))
+    assert run.stdout.splitlines() == [
+        f"{stand_in} ok",
+        "/bin/launchctl refused: launchd only",
+        f"{stand_in} ok",
+    ], run.stderr
 
 
 @linux_only

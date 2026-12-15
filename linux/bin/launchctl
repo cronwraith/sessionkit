@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sessionkit-linux stand-in (linux/ in the Session Kit repository).
 """launchctl for Linux: the verbs the session family calls, and a supervisor behind them.
 
 Every background job of Session Kit is a launchd job: each package writes a
@@ -140,13 +141,13 @@ def run_dir() -> Path:
 
 
 def state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or str(home() / ".local" / "state")
-    return Path(base) / "sessionkit-linux"
+    """Found from the home folder alone, like run_dir() and for its reason:
+    the host and the box share a home folder and not their XDG variables."""
+    return home() / ".local" / "state" / "sessionkit-linux"
 
 
 def config_dir() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or str(home() / ".config")
-    return Path(base) / "sessionkit-linux"
+    return home() / ".config" / "sessionkit-linux"
 
 
 def agents_dir() -> Path:

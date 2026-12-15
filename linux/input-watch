@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sessionkit-linux stand-in (linux/ in the Session Kit repository).
 """input-watch for Linux: tells the ears' keeper which audio devices there are.
 
 On a Mac the keeper builds a Swift CoreAudio helper (input-watch.swift) and

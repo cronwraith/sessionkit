@@ -34,6 +34,12 @@ Run by the Linux installer under the supervisor, in its own venv
 
   speech_server.py [--host 127.0.0.1] [--port 8890] [--models DIR] [--no-preload]
 
+The installer's job also passes `--stands-in-for mlx_audio.server`, which this
+program ignores. It is there to be read in the job's plist: sessionvoice looks
+for a loaded job whose arguments name mlx_audio.server, and when it finds one
+whose port is not answering it refuses to install a second server (which on
+Linux would be the Apple-only one) and names this job instead.
+
 Environment: SESSIONKIT_SPEECH_HOME (default ~/.local/share/sessionkit-linux/speech;
 the models are in its `models` folder), SESSIONKIT_SPEECH_THREADS (CPU threads per
 model; default: onnxruntime's own choice).
@@ -483,6 +489,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"the models folder (default {MODELS_DIR})")
     parser.add_argument("--no-preload", action="store_true",
                         help="load each model at its first request, not at start")
+    parser.add_argument("--stands-in-for", metavar="NAME", default=None,
+                        help="ignored: names the server this one replaces, for whoever reads the job's plist")
     args = parser.parse_args(argv)
     if args.models is not None:
         MODELS_DIR = args.models.expanduser()

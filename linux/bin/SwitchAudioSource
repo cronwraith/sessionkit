@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# sessionkit-linux stand-in (linux/bin in the Session Kit repository).
 # SwitchAudioSource for Linux: the three questions the kit asks of the macOS tool.
 #
 #   SwitchAudioSource -c -t input|output       the current device

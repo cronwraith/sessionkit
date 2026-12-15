@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# sessionkit-linux stand-in (linux/bin in the Session Kit repository).
 # pbpaste for Linux: the clipboard to standard output.
 #
 # The sidebar's "Read Clipboard" item reads macOS's pbpaste. This asks the

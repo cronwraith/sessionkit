@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# sessionkit-linux stand-in (linux/bin in the Session Kit repository).
 # pbcopy for Linux: standard input to the clipboard.
 #
 # The sidebar copies a session id with macOS's pbcopy. This hands the text to

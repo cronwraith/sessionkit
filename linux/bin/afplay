@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# sessionkit-linux stand-in (linux/bin in the Session Kit repository).
 # afplay for Linux: play one sound file and return when it has finished.
 #
 #   afplay FILE
