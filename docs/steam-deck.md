@@ -4,10 +4,12 @@ Session Kit is written for a Mac. This page installs it on a Steam Deck, in a
 distrobox box, and says what is different there. The same installer runs on any
 Debian, Ubuntu or Arch system; the Deck is the one this page walks through.
 
-**NOT YET** on a real Deck. Every step below ran on a fresh account in an
-Ubuntu 24.04 container, with PipeWire and a virtual sound card. Nothing here has
-run on SteamOS, in a distrobox box, under systemd, or with a real microphone and
-speaker. [What is not tested](#what-is-not-tested) lists each gap.
+**NOT YET** on a real Deck. The installer ran from an empty account to a green
+doctor in the Debian 13 image this page uses for the box, started with Docker,
+and in an Ubuntu 24.04 container, with PipeWire and a virtual sound card.
+Nothing here has run on SteamOS, under distrobox or systemd, or with a real
+microphone and speaker. [What is not tested](#what-is-not-tested) lists each
+gap.
 
 ## What you need
 
@@ -217,23 +219,33 @@ it when you like.
 
 ## What is not tested
 
-Tested, in an Ubuntu 24.04 container: the installer from an empty account to a
-green doctor; every job loading under the stand-in; the pager waking on new
-mail; the mouth speaking and the ears hearing through PipeWire, over a virtual
-sound card; a spoken "hey claude" reaching the `heard` box as mail.
+Tested, in the Debian 13 image the box uses (started with Docker, sharing the
+host's PipeWire as distrobox does) and in an Ubuntu 24.04 container:
+
+- The installer, from an empty account to a green `sessionkit doctor`, with
+  tmux 3.7c from backports.
+- Every job loading under the stand-in: the voice jobs, the speech server, the
+  Settings app, the pane-state agent and a seat agent.
+- The pager waking on new mail.
+- The mouth speaking and the ears hearing from inside the box, through the
+  host's PipeWire, over a virtual sound card.
+- A spoken "hey claude" reaching the `heard` box as mail.
+- `launchctl` from the host's side of the shared home folder: it lists the
+  box's jobs, and refuses to start a supervisor there.
+- `sessionview` starting on tmux 3.7c. Nobody looked at the sidebar it drew.
 
 Not tested anywhere yet:
 
-- SteamOS, distrobox, and the Debian 13 box. The container was Ubuntu.
-- The login unit: the container has no systemd.
+- SteamOS and distrobox itself. The box was made with Docker.
+- The login unit: neither container has systemd.
 - A real microphone and a real speaker, and whether the ears hear the mouth.
 - Speech speed on the Deck's CPU.
 - A real Claude Code session: `session start`, the seat, and a spoken line
-  waking the agent. The container had a stand-in for Claude Code.
-- The plugin install from GitHub, which the container could not reach.
+  waking the agent. The containers had a stand-in for Claude Code.
+- The plugin install and the ears' model download: both come from GitHub,
+  which the containers could not reach. The model was put in place by hand.
 - The start time Claude Code writes for a session on Linux (`procStart`). The
   patch reads the two forms it could be.
-- tmux 3.7 and the sidebar: Ubuntu 24.04 has tmux 3.4.
 - The phone bot and calls: they need a Delta Chat account.
 
 ## How the port is laid out
