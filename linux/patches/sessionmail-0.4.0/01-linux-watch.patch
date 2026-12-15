@@ -1,0 +1,133 @@
+--- a/src/sessionmail/_detect.py
++++ b/src/sessionmail/_detect.py
+@@ -108,10 +108,80 @@
+ 
+ def can_watch() -> bool:
+     """Can this platform make the watch? The ONE capability check: true iff
+-    `select` has `kqueue` (BSD and macOS). Everything that must not reach
+-    the watch where it cannot be made asks this, and nothing else spells
+-    the test out."""
+-    return hasattr(select, "kqueue")
++    `select` has `kqueue` (BSD and macOS), or this is Linux, where inotify
++    does the same job (`_Watch`). Everything that must not reach the watch
++    where it cannot be made asks this, and nothing else spells the test
++    out."""
++    return hasattr(select, "kqueue") or sys.platform.startswith("linux")
++
++
++def watch_kind() -> str:
++    """What makes the watch here, for the line that names it."""
++    return "kqueue" if hasattr(select, "kqueue") else "inotify"
++
++
++class _Watch:
++    """The wait behind `detect()`: kqueue where `select` has it (BSD and
++    macOS, unchanged), else inotify through libc (Linux). `wait(s)` returns
++    on an event in NEW or after S seconds, and the caller rescans either
++    way. Where inotify cannot be set up (no libc symbol, the per-user watch
++    limit) the wait is a plain sleep: the poll leg alone, which is the 1 s
++    fallback the design allows."""
++
++    #: IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE: a file written
++    #: into new/, renamed into it (maildir delivery), or linked into it.
++    _IN_MASK = 0x002 | 0x008 | 0x080 | 0x100
++
++    def __init__(self, new: Path) -> None:
++        self.kq = self.fd = self.ino = None
++        if hasattr(select, "kqueue"):
++            # O_EVTONLY (macOS): a watch-only descriptor that does not pin
++            # the volume. The kqueue holds this fd for the life of the wait
++            # and both close with the process - nothing is left behind.
++            self.fd = os.open(new, os.O_RDONLY | getattr(os, "O_EVTONLY", 0))
++            self.kq = select.kqueue()
++            self.kq.control([select.kevent(
++                self.fd,
++                filter=select.KQ_FILTER_VNODE,
++                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
++                fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND,
++            )], 0, 0)
++            return
++        ino = -1
++        try:
++            import ctypes
++            libc = ctypes.CDLL(None, use_errno=True)
++            # IN_NONBLOCK and IN_CLOEXEC are O_NONBLOCK and O_CLOEXEC.
++            ino = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
++            if ino >= 0 and libc.inotify_add_watch(
++                    ino, os.fsencode(new), self._IN_MASK) >= 0:
++                self.ino, ino = ino, -1
++        except (ImportError, OSError, AttributeError):
++            pass                            # no inotify: the poll leg alone
++        finally:
++            if ino >= 0:
++                os.close(ino)
++
++    def wait(self, seconds: float) -> None:
++        seconds = max(0.0, seconds)
++        if self.kq is not None:
++            self.kq.control(None, 1, seconds)
++        elif self.ino is not None:
++            if select.select([self.ino], [], [], seconds)[0]:
++                try:
++                    os.read(self.ino, 65536)    # drain; the caller rescans
++                except OSError:
++                    pass
++        else:
++            time.sleep(seconds)
++
++    def close(self) -> None:
++        if self.kq is not None:
++            self.kq.close()
++        for fd in (self.fd, self.ino):
++            if fd is not None:
++                os.close(fd)
++        self.kq = self.fd = self.ino = None
+ 
+ 
+ class Unsupported(Exception):
+@@ -194,18 +264,8 @@
+         raise Unsupported()
+     new = _new_dir(Path(box))
+ 
+-    # O_EVTONLY (macOS): a watch-only descriptor that does not pin the
+-    # volume. The kqueue holds this fd for the life of the wait and both
+-    # close with the process - nothing is left behind.
+-    fd = os.open(new, os.O_RDONLY | getattr(os, "O_EVTONLY", 0))
+-    kq = select.kqueue()
++    watch = _Watch(new)
+     try:
+-        kq.control([select.kevent(
+-            fd,
+-            filter=select.KQ_FILTER_VNODE,
+-            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+-            fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND,
+-        )], 0, 0)
+         deadline = None if timeout is None else time.monotonic() + timeout
+         while True:
+             # Look FIRST: a resident is returned without waiting at all.
+@@ -237,10 +297,9 @@
+                 wait = min(wait, deadline - now)
+             # An event OR the wait expiring: either way, look again. The
+             # event only decides how soon.
+-            kq.control(None, 1, max(0.0, wait))
++            watch.wait(wait)
+     finally:
+-        kq.close()
+-        os.close(fd)
++        watch.close()
+ 
+ 
+ def follow(box: Path | str, on_wake: Callable[[list[Arrival]], None], *,
+--- a/src/sessionmail/pager.py
++++ b/src/sessionmail/pager.py
+@@ -2966,8 +2966,8 @@
+         else:
+             click.echo("  queue      : NONE - no session id and no seat, so nothing to key "
+                        "a queue on: paging on the box's own new/", err=True)
+-        click.echo(f"  poll       : every {interval:g}s behind the watch (kqueue on new/)",
+-                   err=True)
++        click.echo(f"  poll       : every {interval:g}s behind the watch "
++                   f"({_detect.watch_kind()} on new/)", err=True)
+         if monitor is not None:
+             click.echo(f"  monitor    : ONE stdout line per page, at least {monitor.spacing:g}s "
+                        "apart; never exits on a page. `pager mute` silences it, `pager "

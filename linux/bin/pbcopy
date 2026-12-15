@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# sessionkit-linux stand-in (linux/bin in the Session Kit repository).
+# pbcopy for Linux: standard input to the clipboard.
+#
+# The sidebar copies a session id with macOS's pbcopy. This hands the text to
+# the first clipboard that is here: wl-copy (Wayland), xclip or xsel (X11),
+# and inside tmux with none of those, tmux's own paste buffer.
+#
+# Exit: 0 copied, 1 no clipboard to copy to.
+
+set -u
+
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+  exec wl-copy
+fi
+if [ -n "${DISPLAY:-}" ]; then
+  if command -v xclip >/dev/null 2>&1; then exec xclip -selection clipboard -in; fi
+  if command -v xsel >/dev/null 2>&1; then exec xsel --clipboard --input; fi
+fi
+if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
+  exec tmux load-buffer -
+fi
+cat >/dev/null
+echo "pbcopy: no clipboard here (no wl-copy on Wayland, no xclip or xsel on X11, and not inside tmux)" >&2
+exit 1

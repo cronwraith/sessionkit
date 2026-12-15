@@ -1,0 +1,16 @@
+--- a/src/ears/_keeper/ears-keeper.sh
++++ b/src/ears/_keeper/ears-keeper.sh
+@@ -420,8 +420,11 @@
+   local f m
+   f="${CALL_EARS_DIR:-$("$PY" -m ears.home state-dir call-ears)}" && [ -n "$f" ] || return 0
+   f="$f/live"
+-  # macOS stat by path: Homebrew's GNU stat can come first on PATH, and reads -f as --file-system
+-  m="$(/usr/bin/stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null)" || return 0
++  # GNU stat first: on Linux /usr/bin/stat IS GNU stat, where -f means --file-system, so it
++  # prints the file system's details, fails, and the fallback's answer lands after them in $m.
++  # BSD stat has no -c: it prints nothing and fails, and macOS's own stat is then asked by path
++  # (Homebrew's GNU stat can come first on PATH there, and the first form reads it correctly).
++  m="$(stat -c %Y "$f" 2>/dev/null || /usr/bin/stat -f %m "$f" 2>/dev/null)" || return 0
+   [ $(( $(date +%s) - m )) -le "${EARS_CALLS_LIVE_AGE:-5}" ] || return 0
+   tr -d ' \n' <"$f"
+ }

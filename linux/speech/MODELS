@@ -1,0 +1,19 @@
+# The speech models the Linux server loads, one file per line:
+#   path  bytes  sha256  url
+# fetch-models.sh downloads each to <models dir>/<path> and checks size and sha256.
+# Every URL names a commit, so the bytes cannot change under the pin.
+#
+# Speech in: NVIDIA Parakeet TDT 0.6b v3, int8, exported to ONNX for onnx-asr
+# (huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx, CC-BY-4.0). The same model
+# family the kit asks mlx-audio for (mlx-community/parakeet-tdt-0.6b-v3).
+parakeet-tdt-0.6b-v3/config.json	131	7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd	https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/config.json
+parakeet-tdt-0.6b-v3/vocab.txt	93939	d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d	https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/vocab.txt
+parakeet-tdt-0.6b-v3/nemo128.onnx	139764	a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f	https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/nemo128.onnx
+parakeet-tdt-0.6b-v3/decoder_joint-model.int8.onnx	18202004	eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70	https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/decoder_joint-model.int8.onnx
+parakeet-tdt-0.6b-v3/encoder-model.int8.onnx	652183999	6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09	https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/encoder-model.int8.onnx
+#
+# Speech out: Kokoro-82M v1.0, fp32, and its voice packs, as kokoro-onnx reads them
+# (huggingface.co/fastrtc/kokoro-onnx, Apache-2.0). The same 54 voice names the kit
+# uses (af_sky ...). The quantized exports returned empty audio with kokoro-onnx: fp32 only.
+kokoro/kokoro-v1.0.onnx	325532387	7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5	https://huggingface.co/fastrtc/kokoro-onnx/resolve/8d07950c9b6c87ce6809e9bba7bd494336217c2a/kokoro-v1.0.onnx
+kokoro/voices-v1.0.bin	28214398	bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d	https://huggingface.co/fastrtc/kokoro-onnx/resolve/8d07950c9b6c87ce6809e9bba7bd494336217c2a/voices-v1.0.bin

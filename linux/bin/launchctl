@@ -1,0 +1,1244 @@
+#!/usr/bin/env python3
+# sessionkit-linux stand-in (linux/ in the Session Kit repository).
+"""launchctl for Linux: the verbs the session family calls, and a supervisor behind them.
+
+Every background job of Session Kit is a launchd job: each package writes a
+plist to ~/Library/LaunchAgents and calls `launchctl` to load it, ask about it
+and restart it. Linux has no launchd. This one file stands in for both halves:
+
+- the CLIENT answers the launchctl verbs the family uses, with the output
+  their code parses:
+
+    launchctl bootstrap gui/<uid> <plist>      load a job, and start it if it runs at load
+    launchctl bootout gui/<uid>/<label>        stop a job and forget it
+    launchctl kickstart [-k] gui/<uid>/<label> start a job (-k: stop it first)
+    launchctl print gui/<uid>/<label>          the job, as launchd prints one
+    launchctl print gui/<uid>                  every job
+    launchctl list                             PID, Status, Label, tab-separated
+
+- the SUPERVISOR is the part of launchd those verbs talk to. It reads the same
+  plists and keeps each job as its plist says:
+
+    launchctl supervisor run [--takeover]      in the foreground (the login unit runs this)
+    launchctl supervisor start                 in the background, if none is running
+    launchctl supervisor stop                  stop every job, then the supervisor
+    launchctl supervisor status                is one running, and how many jobs
+
+  `bootstrap` and `kickstart` start the supervisor when none is running, so an
+  installer works before any login unit exists.
+
+What the supervisor does, as launchd does it:
+
+- At its start it loads every plist in ~/Library/LaunchAgents (launchd loads
+  them at login), so jobs come back after a restart with no state file.
+- RunAtLoad starts a job when it is loaded. KeepAlive true restarts it whenever
+  it exits; KeepAlive {SuccessfulExit: false} only after a failed exit. A job
+  is never started twice within its ThrottleInterval (10 s when not given).
+- A job gets its plist's EnvironmentVariables over a small base environment,
+  never the environment of whoever started the supervisor: a job must not
+  inherit a shell's Claude Code session identity.
+- Stopping a job sends SIGTERM, then SIGKILL after ExitTimeOut (20 s). When a
+  job's process exits, the rest of its process group is stopped too, unless
+  the plist says AbandonProcessGroup.
+- WatchPaths and StartInterval start a job on a change or on a timer.
+
+What differs from launchd, on purpose:
+
+- `bootstrap` of a label that is already loaded FROM THE SAME PLIST succeeds:
+  the job is reloaded if the file changed, and left alone if it did not.
+  (launchd answers error 5.) The supervisor loads every plist at its start, so
+  an installer's bootstrap may find its job already there.
+- `bootout` returns once the job's process has gone, not before.
+- One domain, the user's: gui/<uid> and user/<uid> are the same place, and
+  nothing is ever loaded in `system`.
+- Keys with no meaning here are ignored: LimitLoadToSessionType, ProcessType,
+  Nice, and the rest of launchd.plist(5).
+
+One home folder, two systems: a distrobox box shares the host's home folder, so
+this file is on the PATH of both. When ~/.config/sessionkit-linux/box names a
+box, a supervisor starts only inside that box, where the kit's commands and
+libraries are; anywhere else it refuses and says where to go. The client verbs
+work from either side, as the socket is in the shared home folder.
+
+Files: the control socket and lock are in ~/.local/state/sessionkit-linux/run;
+the log is ~/.local/state/sessionkit-linux/launchd.log. Lines `KEY=VALUE` in
+~/.config/sessionkit-linux/environment are added to every job's environment
+(the stand-in for `launchctl setenv`).
+
+Python 3.9 or later, standard library only: it must run from the system's own
+python3, before the kit or any venv exists.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import plistlib
+import pwd
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SELF = Path(os.path.abspath(__file__))
+
+#: launchd's own defaults (launchd.plist(5)).
+DEFAULT_THROTTLE = 10.0
+DEFAULT_EXIT_TIMEOUT = 20.0
+#: How long the rest of a job's process group has after its main process exits.
+GROUP_GRACE = 5.0
+#: What a job that could not be started is recorded as exiting with (EX_CONFIG).
+EX_CONFIG = 78
+
+#: The supervisor's own environment variables a job may see. Everything else a
+#: job gets is its plist's EnvironmentVariables, or the environment file.
+PASSED_ON = (
+    "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR",
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+    "PULSE_SERVER", "PULSE_COOKIE", "PULSE_RUNTIME_PATH", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
+    "container", "CONTAINER_ID", "DISTROBOX_ENTER_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+)
+PASSED_ON_PREFIXES = ("LC_",)
+
+#: Exit codes and words, as launchctl gives them.
+RC_USAGE = 64
+RC_NOT_FOUND = 113
+RC_NO_PROCESS = 3
+RC_IO = 5
+
+
+# --- where things are -------------------------------------------------------------
+
+
+def home() -> Path:
+    return Path(os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def run_dir() -> Path:
+    """The folder of the control socket and the lock: under the home folder,
+    and found from the home folder alone. It must not depend on a variable
+    such as XDG_RUNTIME_DIR that one shell has and another lacks: a client
+    that looked somewhere else would find no supervisor and start a second
+    one, and every job would run twice. A unix socket's path holds 107 bytes,
+    so a very long home folder falls back to /tmp."""
+    given = os.environ.get("SESSIONKIT_LAUNCHD_DIR")
+    if given:
+        return Path(given)
+    folder = home() / ".local" / "state" / "sessionkit-linux" / "run"
+    if len(os.fsencode(str(folder / "control.sock"))) <= 100:
+        return folder
+    return Path(f"/tmp/sessionkit-launchd-{os.getuid()}")
+
+
+def state_dir() -> Path:
+    """Found from the home folder alone, like run_dir() and for its reason:
+    the host and the box share a home folder and not their XDG variables."""
+    return home() / ".local" / "state" / "sessionkit-linux"
+
+
+def config_dir() -> Path:
+    return home() / ".config" / "sessionkit-linux"
+
+
+def agents_dir() -> Path:
+    return home() / "Library" / "LaunchAgents"
+
+
+def socket_path() -> Path:
+    return run_dir() / "control.sock"
+
+
+def log_path() -> Path:
+    return state_dir() / "launchd.log"
+
+
+def domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def container() -> str:
+    """The name of the container this runs in; "" on a host. distrobox exports
+    CONTAINER_ID in a box, and podman writes the name in /run/.containerenv."""
+    name = os.environ.get("CONTAINER_ID", "").strip()
+    if name:
+        return name
+    try:
+        for line in Path("/run/.containerenv").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "name":
+                return value.strip().strip('"')
+    except OSError:
+        pass
+    return ""
+
+
+def wrong_place() -> str | None:
+    """Why no supervisor may start here, or None. The installer writes the box's
+    name to ~/.config/sessionkit-linux/box when it runs inside one; the jobs'
+    commands and libraries are only in that box."""
+    try:
+        box = (config_dir() / "box").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    here = container()
+    if not box or here == box:
+        return None
+    where = f"the box {here}" if here else "the host"
+    return (f"Session Kit's jobs run in the box {box}, and this is {where}. "
+            f"Start them from the box: distrobox enter {box} -- launchctl supervisor start "
+            f"(the login unit does this: systemctl --user start sessionkit). "
+            f"To lift this, remove {config_dir() / 'box'}.")
+
+
+# --- the plist --------------------------------------------------------------------
+
+
+class BadPlist(Exception):
+    """The file is not a job this supervisor can load; the message says why."""
+
+
+def read_plist(path: Path) -> dict:
+    try:
+        with open(path, "rb") as f:
+            data = plistlib.load(f)
+    except FileNotFoundError:
+        raise BadPlist(f"{path}: No such file or directory") from None
+    except OSError as error:
+        raise BadPlist(f"{path}: {error.strerror or error}") from None
+    except Exception as error:  # noqa: BLE001 - plistlib raises several kinds
+        raise BadPlist(f"{path}: not a property list ({error})") from None
+    if not isinstance(data, dict):
+        raise BadPlist(f"{path}: the property list is not a dictionary")
+    label = data.get("Label")
+    if not isinstance(label, str) or not label or "/" in label or label.startswith("."):
+        raise BadPlist(f"{path}: no usable Label")
+    args = data.get("ProgramArguments")
+    program = data.get("Program")
+    if args is not None and not (isinstance(args, list) and args
+                                 and all(isinstance(a, str) for a in args)):
+        raise BadPlist(f"{path}: ProgramArguments is not a list of strings")
+    if program is not None and not isinstance(program, str):
+        raise BadPlist(f"{path}: Program is not a string")
+    if not args and not program:
+        raise BadPlist(f"{path}: neither Program nor ProgramArguments")
+    return data
+
+
+def _number(value, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value) if value >= 0 else default
+
+
+def _strings(value) -> list:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
+class Job:
+    """One loaded job: what its plist asks for, and what has happened to it."""
+
+    def __init__(self, path: Path, data: dict) -> None:
+        self.path = path
+        self.data = data
+        self.label: str = data["Label"]
+        args = list(data.get("ProgramArguments") or [])
+        self.program: str = data.get("Program") or args[0]
+        self.argv: list = args or [self.program]
+        env = data.get("EnvironmentVariables")
+        self.env: dict = (
+            {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
+        )
+        cwd = data.get("WorkingDirectory")
+        self.cwd: str | None = cwd if isinstance(cwd, str) and cwd else None
+        out, err = data.get("StandardOutPath"), data.get("StandardErrorPath")
+        self.stdout: str | None = out if isinstance(out, str) and out else None
+        self.stderr: str | None = err if isinstance(err, str) and err else None
+        self.keep_alive = data.get("KeepAlive", False)
+        self.run_at_load: bool = data.get("RunAtLoad") is True
+        self.throttle: float = _number(data.get("ThrottleInterval"), DEFAULT_THROTTLE)
+        self.exit_timeout: float = _number(data.get("ExitTimeOut"), DEFAULT_EXIT_TIMEOUT)
+        self.abandon_group: bool = data.get("AbandonProcessGroup") is True
+        self.watch_paths: list = _strings(data.get("WatchPaths"))
+        self.start_interval: float = _number(data.get("StartInterval"), 0.0)
+        # what has happened
+        self.proc: subprocess.Popen | None = None
+        self.runs = 0
+        self.last_exit: int | None = None
+        self.last_signal: int | None = None
+        self.last_start: float | None = None      # monotonic
+        self.due: float | None = None             # monotonic: when the next start is owed
+        self.stop_deadline: float | None = None   # monotonic: when SIGTERM becomes SIGKILL
+        self.removing = False                     # bootout: forget it once it has gone
+        self.restart = False                      # kickstart -k: start again once it has gone
+        self.replacement: Job | None = None     # a reload: this takes its place once it has gone
+        self.pending = False                      # a watched path changed while it ran
+        self.watched: dict = {}
+        self.next_interval: float | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self.proc.pid if self.proc is not None else None
+
+    @property
+    def state(self) -> str:
+        if self.proc is not None:
+            return "running"
+        return "spawn scheduled" if self.due is not None else "not running"
+
+    def starts_at_load(self) -> bool:
+        """RunAtLoad, or a KeepAlive that needs one run to have anything to keep."""
+        if self.run_at_load or self.keep_alive is True:
+            return True
+        return isinstance(self.keep_alive, dict) and "SuccessfulExit" in self.keep_alive
+
+    def keeps_alive_after(self, code: int | None, sig: int | None) -> bool:
+        """Does KeepAlive ask for another run after this exit? A dictionary's
+        conditions are OR'd, as launchd ORs them."""
+        keep = self.keep_alive
+        if keep is True:
+            return True
+        if not isinstance(keep, dict):
+            return False
+        ok = code == 0 and sig is None
+        wanted = False
+        if isinstance(keep.get("SuccessfulExit"), bool):
+            wanted = wanted or (keep["SuccessfulExit"] == ok)
+        if isinstance(keep.get("Crashed"), bool):
+            wanted = wanted or (keep["Crashed"] == (sig is not None))
+        return wanted
+
+    def status(self) -> int:
+        """`launchctl list`'s Status: the last exit code, a signal as -N."""
+        if self.last_signal is not None:
+            return -self.last_signal
+        return self.last_exit or 0
+
+
+# --- the supervisor ---------------------------------------------------------------
+
+
+class AlreadyRunning(Exception):
+    pass
+
+
+class Supervisor:
+    def __init__(self) -> None:
+        self.jobs: dict = {}
+        self.lingering: list = []          # (pgid, monotonic deadline): groups owed a SIGKILL
+        self.stopping = False
+        self.selector = selectors.DefaultSelector()
+        self.listener: socket.socket | None = None
+        self.lock_fd: int | None = None
+        self.wake_r: socket.socket | None = None
+        self.wake_w: socket.socket | None = None
+        self.started = time.time()
+
+    # -- logging
+
+    def log(self, text: str) -> None:
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n"
+        try:
+            log_path().parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path(), "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+        if sys.stderr is not None and sys.stderr.isatty():
+            sys.stderr.write(line)
+
+    # -- start and stop of the supervisor itself
+
+    def take_lock(self) -> None:
+        folder = run_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        os.chmod(folder, 0o700)
+        fd = os.open(folder / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise AlreadyRunning() from None
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+        self.lock_fd = fd
+
+    def listen(self) -> None:
+        path = socket_path()
+        try:
+            path.unlink()                   # ours by the lock: a dead supervisor's leftover
+        except FileNotFoundError:
+            pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            listener.bind(str(path))
+        finally:
+            os.umask(old)
+        listener.listen(16)
+        listener.setblocking(False)
+        self.listener = listener
+        self.selector.register(listener, selectors.EVENT_READ, "client")
+        self.wake_r, self.wake_w = socket.socketpair()
+        self.wake_r.setblocking(False)
+        self.wake_w.setblocking(False)
+        self.selector.register(self.wake_r, selectors.EVENT_READ, "wake")
+        signal.set_wakeup_fd(self.wake_w.fileno(), warn_on_full_buffer=False)
+        signal.signal(signal.SIGCHLD, lambda *_: None)   # only to wake the loop
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, self.on_stop_signal)
+
+    def on_stop_signal(self, signum, _frame) -> None:
+        if not self.stopping:
+            self.log(f"supervisor: {signal.Signals(signum).name}: stopping every job")
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self.stopping = True
+        for job in self.jobs.values():
+            job.due = None
+            job.restart = False
+            job.replacement = None
+            self.stop(job)
+
+    def load_all(self) -> None:
+        folder = agents_dir()
+        try:
+            paths = sorted(folder.glob("*.plist"))
+        except OSError:
+            paths = []
+        for path in paths:
+            try:
+                data = read_plist(path)
+            except BadPlist as bad:
+                self.log(f"supervisor: skipped {bad}")
+                continue
+            if data.get("Disabled") is True:
+                self.log(f"supervisor: {data['Label']} is Disabled in {path}; not loaded")
+                continue
+            if data["Label"] in self.jobs:
+                self.log(f"supervisor: {path} repeats the label {data['Label']}; not loaded")
+                continue
+            self.add(Job(path, data))
+
+    def run(self) -> int:
+        self.listen()
+        self.log(f"supervisor: started, pid {os.getpid()}, socket {socket_path()}")
+        self.load_all()
+        while True:
+            self.reap()
+            self.tick()
+            if (self.stopping and not self.lingering
+                    and not any(j.proc is not None for j in self.jobs.values())):
+                break
+            for key, _ in self.selector.select(self.timeout()):
+                if key.data == "wake":
+                    try:
+                        while self.wake_r.recv(4096):
+                            pass
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                elif key.data == "client":
+                    self.serve()
+        self.finish()
+        return 0
+
+    def finish(self) -> None:
+        try:
+            socket_path().unlink()
+        except OSError:
+            pass
+        self.log(f"supervisor: stopped after {int(time.time() - self.started)}s")
+
+    def timeout(self) -> float:
+        now = time.monotonic()
+        soonest = now + 1.0                       # the watch and interval tick
+        for job in self.jobs.values():
+            for at in (job.due, job.stop_deadline):
+                if at is not None:
+                    soonest = min(soonest, at)
+        for _pgid, at in self.lingering:
+            soonest = min(soonest, at)
+        return max(0.0, min(1.0, soonest - now))
+
+    # -- jobs
+
+    def add(self, job: Job) -> None:
+        self.jobs[job.label] = job
+        job.watched = {p: self.signature(p) for p in job.watch_paths}
+        if job.start_interval > 0:
+            job.next_interval = time.monotonic() + job.start_interval
+        self.log(f"{job.label}: loaded from {job.path}")
+        if job.starts_at_load():
+            self.spawn(job)
+
+    def environment(self, job: Job) -> dict:
+        env = {k: v for k, v in os.environ.items()
+               if k in PASSED_ON or k.startswith(PASSED_ON_PREFIXES)}
+        user = pwd.getpwuid(os.getuid())
+        env.setdefault("HOME", str(home()))
+        env.setdefault("USER", user.pw_name)
+        env.setdefault("LOGNAME", user.pw_name)
+        env.setdefault("SHELL", user.pw_shell or "/bin/sh")
+        runtime = f"/run/user/{os.getuid()}"
+        if os.path.isdir(runtime):            # where PipeWire's and the session bus's sockets are
+            env.setdefault("XDG_RUNTIME_DIR", runtime)
+            if os.path.exists(f"{runtime}/bus"):
+                env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+        env["PATH"] = default_path()
+        env.update(environment_file())
+        env.setdefault("SESSIONKIT_LAUNCHCTL", str(SELF))
+        env.setdefault("SESSIONMAIL_LAUNCHCTL", str(SELF))
+        env.update(job.env)
+        env["XPC_SERVICE_NAME"] = job.label
+        return env
+
+    def spawn(self, job: Job) -> None:
+        """Start JOB now. A start that fails is an exit with EX_CONFIG, and
+        KeepAlive decides what follows, as for any other exit."""
+        now = time.monotonic()
+        job.due = None
+        job.pending = False
+        env = self.environment(job)
+        program = job.program
+        if "/" not in program:
+            program = shutil.which(program, path=env.get("PATH")) or program
+        opened = []
+        try:
+            out = self.open_log(job, job.stdout, opened)
+            err = out if job.stderr == job.stdout else self.open_log(job, job.stderr, opened)
+            job.proc = subprocess.Popen(
+                job.argv,
+                executable=program,
+                cwd=job.cwd or "/",
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,          # its own process group, so a stop can reach it all
+                close_fds=True,
+            )
+        except OSError as error:
+            job.proc = None
+            job.runs += 1
+            job.last_start = now
+            job.last_exit, job.last_signal = EX_CONFIG, None
+            what = (f"its WorkingDirectory {job.cwd} is not there"
+                    if job.cwd and not os.path.isdir(job.cwd) else f"{error.strerror or error}")
+            self.log(f"{job.label}: could not start {program}: {what}")
+            if not self.stopping and not job.removing and job.keeps_alive_after(EX_CONFIG, None):
+                job.due = now + max(job.throttle, 1.0)
+            return
+        finally:
+            for f in opened:
+                f.close()
+        job.runs += 1
+        job.last_start = now
+        self.log(f"{job.label}: started, pid {job.proc.pid} (run {job.runs})")
+
+    def open_log(self, job: Job, path: str | None, opened: list):
+        if not path:
+            return subprocess.DEVNULL
+        try:
+            # launchd makes the file and not its folder; a lost log helps nobody.
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            f = open(path, "ab")  # noqa: SIM115 - closed by spawn(), once the child holds it
+        except OSError as error:
+            self.log(f"{job.label}: cannot write {path} ({error.strerror or error}); output dropped")
+            return subprocess.DEVNULL
+        opened.append(f)
+        return f
+
+    def stop(self, job: Job) -> None:
+        """Ask JOB's process to stop: SIGTERM now, SIGKILL at its ExitTimeOut."""
+        job.due = None
+        if job.proc is None or job.stop_deadline is not None:
+            return
+        job.stop_deadline = time.monotonic() + job.exit_timeout
+        try:
+            job.proc.terminate()
+        except ProcessLookupError:
+            pass
+
+    def signal_group(self, pgid: int, sig: int) -> bool:
+        """Signal a job's process group; False when nobody is left in it."""
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    def reap(self) -> None:
+        for job in list(self.jobs.values()):
+            if job.proc is None:
+                continue
+            code = job.proc.poll()
+            if code is None:
+                continue
+            pgid = job.proc.pid
+            job.proc = None
+            job.stop_deadline = None
+            if code < 0:
+                job.last_exit, job.last_signal = None, -code
+                how = f"signal {-code}"
+            else:
+                job.last_exit, job.last_signal = code, None
+                how = f"exit {code}"
+            self.log(f"{job.label}: pid {pgid} ended ({how})")
+            if not job.abandon_group and self.signal_group(pgid, signal.SIGTERM):
+                self.lingering.append((pgid, time.monotonic() + GROUP_GRACE))
+            self.after_exit(job, code if code >= 0 else None, -code if code < 0 else None)
+
+    def after_exit(self, job: Job, code: int | None, sig: int | None) -> None:
+        now = time.monotonic()
+        if job.removing:
+            del self.jobs[job.label]
+            self.log(f"{job.label}: booted out")
+            if job.replacement is not None and not self.stopping:
+                self.add(job.replacement)
+            return
+        if self.stopping:
+            return
+        if job.restart:
+            job.restart = False
+            self.spawn(job)
+            return
+        if job.pending or job.keeps_alive_after(code, sig):
+            job.due = max(now, (job.last_start or now) + job.throttle)
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        for job in list(self.jobs.values()):
+            if job.proc is not None:
+                if job.stop_deadline is not None and now >= job.stop_deadline:
+                    self.log(f"{job.label}: still running {job.exit_timeout:g}s after SIGTERM; SIGKILL")
+                    job.stop_deadline = now + 5.0
+                    try:
+                        job.proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    if not job.abandon_group:
+                        self.signal_group(job.proc.pid, signal.SIGKILL)
+            elif job.due is not None and now >= job.due and not self.stopping:
+                self.spawn(job)
+            if self.stopping or job.removing:
+                continue
+            if job.watch_paths:
+                seen = {p: self.signature(p) for p in job.watch_paths}
+                if seen != job.watched:
+                    job.watched = seen
+                    self.demand(job, "a watched path changed")
+            if job.next_interval is not None and now >= job.next_interval:
+                job.next_interval = now + job.start_interval
+                self.demand(job, "its interval came round")
+        still = []
+        for pgid, deadline in self.lingering:
+            if now >= deadline:
+                self.signal_group(pgid, signal.SIGKILL)
+            elif self.signal_group(pgid, 0):
+                still.append((pgid, deadline))
+        self.lingering = still
+
+    def demand(self, job: Job, why: str) -> None:
+        """Start JOB because something asked for a run, within its throttle."""
+        if job.proc is not None:
+            job.pending = True
+            return
+        if job.due is None:
+            now = time.monotonic()
+            job.due = now if job.last_start is None else max(now, job.last_start + job.throttle)
+            self.log(f"{job.label}: {why}")
+
+    @staticmethod
+    def signature(path: str):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    # -- requests
+
+    def serve(self) -> None:
+        try:
+            conn, _ = self.listener.accept()
+        except (BlockingIOError, InterruptedError):
+            return
+        with conn:
+            conn.settimeout(5.0)
+            try:
+                raw = b""
+                while not raw.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+                request = json.loads(raw.decode("utf-8"))
+                reply = self.answer(request)
+            except Exception as error:  # noqa: BLE001 - one bad request must not stop the supervisor
+                self.log(f"supervisor: a request failed: {type(error).__name__}: {error}")
+                reply = {"rc": 1, "err": f"launchctl: the supervisor could not answer: {error}"}
+            try:
+                conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+            except OSError:
+                pass
+
+    def answer(self, request: dict) -> dict:
+        verb = request.get("verb")
+        if verb == "ping":
+            return {"rc": 0, "pid": os.getpid(), "jobs": len(self.jobs),
+                    "running": sum(1 for j in self.jobs.values() if j.proc is not None)}
+        if verb == "shutdown":
+            self.log("supervisor: asked to stop: stopping every job")
+            self.shutdown()
+            return {"rc": 0, "pid": os.getpid()}
+        if self.stopping:
+            return {"rc": RC_IO, "err": "launchctl: the supervisor is stopping"}
+        if verb == "list":
+            return {"rc": 0, "jobs": [self.row(j) for j in sorted(self.jobs.values(), key=lambda j: j.label)]}
+        if verb == "bootstrap":
+            return self.bootstrap(Path(request["path"]))
+        label = request.get("label")
+        job = self.jobs.get(label)
+        if job is None or job.removing:
+            return {"rc": RC_NOT_FOUND, "found": False}
+        if verb == "print":
+            return {"rc": 0, "job": self.row(job, full=True)}
+        if verb == "bootout":
+            job.removing = True
+            job.restart = False
+            if job.proc is None:
+                del self.jobs[job.label]
+                self.log(f"{job.label}: booted out")
+                return {"rc": 0, "gone": True}
+            self.stop(job)
+            return {"rc": 0, "gone": False, "pid": job.pid}
+        if verb == "kickstart":
+            if job.proc is not None:
+                if request.get("kill"):
+                    job.restart = True
+                    self.stop(job)
+                    return {"rc": 0, "pid": job.pid, "stopping": True, "runs": job.runs}
+                return {"rc": 0, "pid": job.pid}
+            self.spawn(job)
+            return {"rc": 0, "pid": job.pid}
+        return {"rc": RC_USAGE, "err": f"launchctl: the supervisor has no verb {verb!r}"}
+
+    def bootstrap(self, path: Path) -> dict:
+        try:
+            data = read_plist(path)
+        except BadPlist as bad:
+            return {"rc": RC_IO, "err": str(bad)}
+        new = Job(path, data)
+        old = self.jobs.get(new.label)
+        if old is None:
+            self.add(new)
+            return {"rc": 0}
+        if old.removing and old.replacement is None:
+            # a bootout is still waiting for the process: the new job follows it
+            old.replacement = new
+            return {"rc": 0}
+        if old.path != path:
+            return {"rc": RC_IO, "err": f"{new.label} is already loaded, from {old.path}"}
+        if old.data == data:
+            return {"rc": 0, "note": "already loaded"}
+        self.log(f"{new.label}: its plist changed; reloading")
+        old.removing, old.restart, old.replacement = True, False, new
+        if old.proc is None:
+            del self.jobs[old.label]
+            self.add(new)
+        else:
+            self.stop(old)
+        return {"rc": 0}
+
+    def row(self, job: Job, full: bool = False) -> dict:
+        row = {"label": job.label, "pid": job.pid, "status": job.status()}
+        if full:
+            row.update(
+                path=str(job.path), state=job.state, program=job.program, argv=job.argv,
+                cwd=job.cwd, stdout=job.stdout, stderr=job.stderr, env=job.env,
+                runs=job.runs, last_exit=job.last_exit, last_signal=job.last_signal,
+                throttle=job.throttle, exit_timeout=job.exit_timeout,
+                keep_alive=job.keep_alive is True or isinstance(job.keep_alive, dict),
+                run_at_load=job.run_at_load, default_path=default_path(),
+            )
+        return row
+
+
+def default_path() -> str:
+    """A job's PATH when its plist names none: the kit's commands, then the system's."""
+    return os.pathsep.join([str(home() / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin",
+                            "/usr/local/sbin", "/usr/sbin", "/sbin"])
+
+
+def environment_file() -> dict:
+    """KEY=VALUE lines of ~/.config/sessionkit-linux/environment: every job's."""
+    out = {}
+    try:
+        text = (config_dir() / "environment").read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and all(c.isalnum() or c == "_" for c in key) and not key[0].isdigit():
+            out[key] = value
+    return out
+
+
+# --- the client -------------------------------------------------------------------
+
+
+class NoSupervisor(Exception):
+    pass
+
+
+def ask(request: dict, timeout: float = 15.0) -> dict:
+    """One request to the supervisor. NoSupervisor when none is listening."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        try:
+            s.connect(str(socket_path()))
+        except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+            raise NoSupervisor() from None
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ECONNREFUSED):
+                raise NoSupervisor() from None
+            raise
+        raw = b""
+        try:
+            s.sendall(json.dumps(request).encode("utf-8") + b"\n")
+            while not raw.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+        except (ConnectionResetError, BrokenPipeError):
+            raw = b""     # it went away while we asked: the same as not there
+    if not raw.endswith(b"\n"):
+        raise NoSupervisor()
+    return json.loads(raw.decode("utf-8"))
+
+
+def start_supervisor(wait: float = 10.0) -> bool:
+    """Start a supervisor in the background unless one answers. True once one does."""
+    try:
+        ask({"verb": "ping"})
+        return True
+    except NoSupervisor:
+        pass
+    if wrong_place():
+        return False
+    state_dir().mkdir(parents=True, exist_ok=True)
+    with open(log_path(), "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(SELF), "supervisor", "run"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=True, close_fds=True, cwd="/",
+        )
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            ask({"verb": "ping"})
+            return True
+        except NoSupervisor:
+            time.sleep(0.05)
+    return False
+
+
+def no_supervisor_why() -> str:
+    """What to tell the caller when start_supervisor() said no."""
+    return wrong_place() or f"The supervisor did not start; see {log_path()}."
+
+
+def err(text: str) -> None:
+    sys.stderr.write(text.rstrip("\n") + "\n")
+
+
+def usage_error(text: str) -> int:
+    err(text)
+    err("Usage: launchctl bootstrap|bootout|kickstart|print|list|supervisor ... "
+        "(the Linux stand-in for Session Kit; `launchctl help`)")
+    return RC_USAGE
+
+
+def split_target(target: str) -> tuple:
+    """`gui/<uid>/<label>` -> (domain ok?, label or None). `user/<uid>` is the
+    same domain here; `system` and another user's are never ours."""
+    parts = target.split("/", 2)
+    if len(parts) < 2 or parts[0] not in ("gui", "user", "system"):
+        raise ValueError(target)
+    label = parts[2] if len(parts) == 3 and parts[2] else None
+    ours = parts[0] in ("gui", "user") and parts[1] == str(os.getuid())
+    return ours, label
+
+
+def not_found(target: str, label: str | None) -> int:
+    err("Bad request.")
+    err(f'Could not find service "{label or target}" in domain for user gui: {os.getuid()}')
+    return RC_NOT_FOUND
+
+
+def cmd_bootstrap(args: list) -> int:
+    if len(args) < 2:
+        return usage_error("Usage: launchctl bootstrap <domain-target> <plist-path>...")
+    try:
+        ours, label = split_target(args[0])
+    except ValueError:
+        return usage_error("Unrecognized target specifier.")
+    if not ours or label is not None:
+        err("Bootstrap failed: 1: Operation not permitted")
+        err(f"This stand-in has one domain, {domain()}.")
+        return 1
+    if not start_supervisor():
+        err("Bootstrap failed: 5: Input/output error")
+        err(no_supervisor_why())
+        return RC_IO
+    worst = 0
+    for raw in args[1:]:
+        reply = ask({"verb": "bootstrap", "path": os.path.abspath(os.path.expanduser(raw))})
+        if reply.get("rc", 1) != 0:
+            err(f"Bootstrap failed: {RC_IO}: Input/output error")
+            if reply.get("err"):
+                err(reply["err"])
+            worst = RC_IO
+    return worst
+
+
+def cmd_bootout(args: list) -> int:
+    if not args:
+        return usage_error("Usage: launchctl bootout <domain-target> [plist-path] | <service-target>")
+    try:
+        ours, label = split_target(args[0])
+    except ValueError:
+        return usage_error("Unrecognized target specifier.")
+    if label is None and len(args) >= 2:
+        try:
+            label = read_plist(Path(os.path.expanduser(args[1])))["Label"]
+        except BadPlist as bad:
+            err(f"Boot-out failed: {RC_IO}: Input/output error")
+            err(str(bad))
+            return RC_IO
+    if label is None:
+        return usage_error("launchctl bootout: this stand-in boots out one service, not a whole domain")
+    reply: dict = {"rc": RC_NOT_FOUND}
+    if ours:
+        try:
+            reply = ask({"verb": "bootout", "label": label})
+        except NoSupervisor:
+            pass
+    if reply.get("rc") != 0:
+        err(f"Boot-out failed: {RC_NO_PROCESS}: No such process")
+        return RC_NO_PROCESS
+    if reply.get("gone"):
+        return 0
+    # launchd answers while the job is still going; callers then bootstrap at
+    # once, so wait here until the process has gone (it has ExitTimeOut, then SIGKILL)
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        try:
+            listed = ask({"verb": "list"}).get("jobs", [])
+        except NoSupervisor:
+            return 0
+        if not any(row["label"] == label and row["pid"] == reply.get("pid") for row in listed):
+            return 0
+        time.sleep(0.05)
+    err(f"Boot-out failed: 36: Operation now in progress ({label} has not stopped)")
+    return 36
+
+
+def cmd_kickstart(args: list) -> int:
+    flags = [a for a in args if a.startswith("-")]
+    rest = [a for a in args if not a.startswith("-")]
+    letters = "".join(f.lstrip("-") for f in flags)
+    if len(rest) != 1 or any(c not in "kps" for c in letters):
+        return usage_error("Usage: launchctl kickstart [-k] [-p] <service-target>")
+    try:
+        ours, label = split_target(rest[0])
+    except ValueError:
+        return usage_error("Unrecognized target specifier.")
+    if not ours or label is None:
+        return not_found(rest[0], label)
+    if not start_supervisor():
+        err(no_supervisor_why())
+        return RC_IO
+    reply = ask({"verb": "kickstart", "label": label, "kill": "k" in letters})
+    if reply.get("rc") == RC_NOT_FOUND:
+        return not_found(rest[0], label)
+    if reply.get("rc", 1) != 0:
+        err(reply.get("err") or "launchctl kickstart failed")
+        return reply.get("rc", 1)
+    pid = reply.get("pid")
+    if reply.get("stopping"):
+        # -k of a running job: it is started again once the old process has
+        # gone. Answer when the new one is there, so `-p` names it and a
+        # caller that looks straight away sees the restarted job.
+        pid = None
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            try:
+                now = ask({"verb": "print", "label": label})
+            except NoSupervisor:
+                break
+            if now.get("rc") != 0:
+                break
+            if now["job"]["runs"] > reply["runs"]:
+                pid = now["job"]["pid"]
+                break
+            time.sleep(0.05)
+        else:
+            err(f"launchctl kickstart: {label} has not stopped after 60 s")
+            return 36
+    if "p" in letters and pid:
+        print(f"service spawned with pid: {pid}")
+    return 0
+
+
+def signal_words(number: int) -> str:
+    try:
+        return signal.strsignal(number) or f"Signal {number}"
+    except ValueError:
+        return f"Signal {number}"
+
+
+def print_job(job: dict) -> None:
+    """One job, laid out as `launchctl print gui/<uid>/<label>` lays it out.
+    What the family reads: `pid = N`, `state = ...`, `runs = N`, `last exit
+    code = N` or `(never exited)`, `last terminating signal = Words: N`, and
+    each environment variable as `KEY => VALUE` on a line of its own."""
+    lines = [f"{domain()}/{job['label']} = {{"]
+    lines += [
+        f"\tactive count = {1 if job['pid'] else 0}",
+        f"\tpath = {job['path']}",
+        "\ttype = LaunchAgent",
+        f"\tstate = {job['state']}",
+        "",
+        f"\tprogram = {job['program']}",
+        "\targuments = {",
+        *[f"\t\t{a}" for a in job["argv"]],
+        "\t}",
+        "",
+    ]
+    if job.get("cwd"):
+        lines.append(f"\tworking directory = {job['cwd']}")
+    if job.get("stdout"):
+        lines.append(f"\tstdout path = {job['stdout']}")
+    if job.get("stderr"):
+        lines.append(f"\tstderr path = {job['stderr']}")
+    lines += [
+        "\tdefault environment = {",
+        f"\t\tPATH => {job['default_path']}",
+        "\t}",
+        "",
+        "\tenvironment = {",
+        *[f"\t\t{k} => {v}" for k, v in job["env"].items()],
+        f"\t\tXPC_SERVICE_NAME => {job['label']}",
+        "\t}",
+        "",
+        f"\tdomain = {domain()}",
+        f"\tminimum runtime = {job['throttle']:g}",
+        f"\texit timeout = {job['exit_timeout']:g}",
+        f"\truns = {job['runs']}",
+    ]
+    if job["pid"]:
+        lines.append(f"\tpid = {job['pid']}")
+    if job["last_signal"] is not None:
+        lines.append(f"\tlast terminating signal = {signal_words(job['last_signal'])}: {job['last_signal']}")
+    elif job["last_exit"] is not None:
+        lines.append(f"\tlast exit code = {job['last_exit']}")
+    else:
+        lines.append("\tlast exit code = (never exited)")
+    properties = [name for name, on in (("keepalive", job["keep_alive"]), ("runatload", job["run_at_load"])) if on]
+    lines += ["", f"\tproperties = {' | '.join(properties) or '(none)'}", "}"]
+    print("\n".join(lines))
+
+
+def cmd_print(args: list) -> int:
+    if len(args) != 1:
+        return usage_error("Usage: launchctl print <domain-target> | <service-target>")
+    try:
+        ours, label = split_target(args[0])
+    except ValueError:
+        return usage_error("Unrecognized target specifier.")
+    if not ours:
+        return not_found(args[0], label)
+    try:
+        if label is None:
+            jobs = ask({"verb": "list"}).get("jobs", [])
+        else:
+            reply = ask({"verb": "print", "label": label})
+    except NoSupervisor:
+        if label is not None:
+            return not_found(args[0], label)
+        jobs = []
+    if label is None:
+        print(f"{domain()} = {{")
+        print("\ttype = user gui")
+        print("\tsupervisor = the Linux stand-in for launchd (Session Kit)")
+        print("\tservices = {")
+        for row in jobs:
+            print(f"\t\t{row['pid'] or 0:>8} {row['status']:>6} \t{row['label']}")
+        print("\t}")
+        print("}")
+        return 0
+    if reply.get("rc") != 0:
+        return not_found(args[0], label)
+    print_job(reply["job"])
+    return 0
+
+
+def cmd_list(args: list) -> int:
+    try:
+        jobs = ask({"verb": "list"}).get("jobs", [])
+    except NoSupervisor:
+        jobs = []
+    if args:
+        row = next((r for r in jobs if r["label"] == args[0]), None)
+        if row is None:
+            err(f'Could not find service "{args[0]}" in domain for user gui: {os.getuid()}')
+            return RC_NOT_FOUND
+        print("{")
+        print(f'\t"Label" = "{row["label"]}";')
+        print(f'\t"LastExitStatus" = {row["status"]};')
+        if row["pid"]:
+            print(f'\t"PID" = {row["pid"]};')
+        print("};")
+        return 0
+    print("PID\tStatus\tLabel")
+    for row in jobs:
+        print(f"{row['pid'] or '-'}\t{row['status']}\t{row['label']}")
+    return 0
+
+
+def cmd_supervisor(args: list) -> int:
+    verb = args[0] if args else ""
+    if verb == "run":
+        takeover = "--takeover" in args[1:]
+        if any(a != "--takeover" for a in args[1:]):
+            return usage_error("Usage: launchctl supervisor run [--takeover]")
+        if wrong_place():
+            err(f"launchctl supervisor: {wrong_place()}")
+            return 1
+        supervisor = Supervisor()
+        deadline = time.monotonic() + 90.0
+        asked = False
+        while True:
+            try:
+                supervisor.take_lock()
+                break
+            except AlreadyRunning:
+                if not takeover:
+                    err("launchctl supervisor: one is already running (launchctl supervisor status)")
+                    return 1
+                if not asked:
+                    asked = True
+                    try:
+                        ask({"verb": "shutdown"})
+                    except NoSupervisor:
+                        pass
+                if time.monotonic() >= deadline:
+                    err("launchctl supervisor: the running one did not stop in 90 s; not taking over")
+                    return 1
+                time.sleep(0.1)
+        return supervisor.run()
+    if verb == "start":
+        if start_supervisor():
+            return cmd_supervisor(["status"])
+        err(f"launchctl supervisor: {no_supervisor_why()}")
+        return 1
+    if verb == "stop":
+        try:
+            ask({"verb": "shutdown"})
+        except NoSupervisor:
+            print("supervisor: not running")
+            return 0
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            try:
+                ask({"verb": "ping"})
+            except NoSupervisor:
+                print("supervisor: stopped, and every job with it")
+                return 0
+            time.sleep(0.1)
+        err("launchctl supervisor: it has not stopped after 90 s")
+        return 1
+    if verb == "status":
+        try:
+            reply = ask({"verb": "ping"})
+        except NoSupervisor:
+            print("supervisor: not running")
+            return 1
+        print(f"supervisor: running, pid {reply['pid']}, {reply['jobs']} job(s) loaded, "
+              f"{reply['running']} running; log {log_path()}")
+        return 0
+    return usage_error("Usage: launchctl supervisor run [--takeover] | start | stop | status")
+
+
+HELP = """launchctl: the Linux stand-in for launchd that Session Kit's Steam Deck port installs.
+
+  launchctl bootstrap gui/<uid> <plist>...     load each job, and start it if it runs at load
+  launchctl bootout gui/<uid>/<label>          stop a job and forget it (also: gui/<uid> <plist>)
+  launchctl kickstart [-k] [-p] gui/<uid>/<label>
+                                               start a job; -k stops it first; -p prints its pid
+  launchctl print gui/<uid>/<label>            one job: state, pid, runs, last exit, environment
+  launchctl print gui/<uid>                    every loaded job
+  launchctl list [<label>]                     PID, Status, Label
+
+  launchctl supervisor run [--takeover]        the supervisor, in the foreground
+  launchctl supervisor start | stop | status   in the background; stop every job; is it running
+
+Jobs are the plists in ~/Library/LaunchAgents, as on a Mac. Any other launchctl verb exits 64."""
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return 0 if argv else RC_USAGE
+    verb, args = argv[0], argv[1:]
+    commands = {
+        "bootstrap": cmd_bootstrap,
+        "bootout": cmd_bootout,
+        "kickstart": cmd_kickstart,
+        "print": cmd_print,
+        "list": cmd_list,
+        "supervisor": cmd_supervisor,
+    }
+    if verb == "version":
+        print("launchctl: Session Kit's Linux stand-in for launchd, version 1")
+        return 0
+    if verb not in commands:
+        err(f"Unrecognized subcommand: {verb}")
+        err("This is Session Kit's Linux stand-in: bootstrap, bootout, kickstart, print, list, supervisor.")
+        return RC_USAGE
+    try:
+        return commands[verb](args)
+    except BrokenPipeError:
+        return 0
+    except (OSError, ValueError) as error:
+        err(f"launchctl {verb}: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

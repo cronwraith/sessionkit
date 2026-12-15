@@ -9,6 +9,25 @@ stamps this file.
 
 ## [Unreleased]
 
+- A Linux port, for the Steam Deck, in the new `linux` folder. The Mac's
+  `install.sh` is unchanged. `linux/install.sh` installs the kit on a
+  Debian, Ubuntu or Arch system (on a Deck: in a distrobox box), with
+  `--check` as on the Mac; [docs/steam-deck.md](docs/steam-deck.md) walks
+  through it and says what is not tested: nothing has run on a real Deck.
+  What it brings: the family packages built from their PyPI sources with
+  patches (the pager wakes on inotify, Linux start times, and the macOS
+  gates of `session start`, the pane-state agent, the phone bot and the
+  seat agent); `launchctl` for Linux, a stand-in with a supervisor of its
+  own that runs the same plists; a speech server on port 8890 that serves
+  Parakeet and Kokoro from the CPU where the Mac runs mlx-audio; and
+  stand-ins for the keeper's device watcher, `afplay`, `pbcopy`, `pbpaste`
+  and `SwitchAudioSource`.
+- `sessionkit doctor` runs the Linux port's checker on a Linux system where
+  the port is installed, in place of the Mac's `install.sh --check`, and
+  then its own rows as before. Anywhere else it is unchanged.
+- `sessionkit service` finds `launchctl` on the PATH on Linux, where there
+  is no `/bin/launchctl`. `SESSIONKIT_LAUNCHCTL` still wins.
+
 ## [0.4.0] - 2026-11-15
 
 - The kit puts `sessionvoice-web` on the PATH, beside sessionvoice's other

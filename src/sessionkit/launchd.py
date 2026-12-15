@@ -24,7 +24,9 @@ from __future__ import annotations
 import os
 import plistlib
 import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,7 +83,15 @@ def target(label: str) -> str:
 
 
 def program() -> str:
-    return os.environ.get(LAUNCHCTL_ENV) or DEFAULT_LAUNCHCTL
+    """SESSIONKIT_LAUNCHCTL, else /bin/launchctl. Linux has no /bin/launchctl:
+    the Linux port puts a stand-in on the PATH (linux/bin/launchctl), and
+    that one is taken when it is there."""
+    given = os.environ.get(LAUNCHCTL_ENV)
+    if given:
+        return given
+    if sys.platform.startswith("linux") and not os.path.exists(DEFAULT_LAUNCHCTL):
+        return shutil.which("launchctl") or DEFAULT_LAUNCHCTL
+    return DEFAULT_LAUNCHCTL
 
 
 def launchctl(*args: str) -> Ran:

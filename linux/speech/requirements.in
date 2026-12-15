@@ -1,0 +1,12 @@
+# The Linux speech server's own dependencies (linux/speech/speech_server.py).
+# They never go in pyproject.toml: the server gets its own venv, as mlx-audio
+# does on the Mac. requirements.txt is this file compiled with hashes:
+#   uv pip compile --python-version 3.14 --python-platform x86_64-unknown-linux-gnu \
+#     --generate-hashes linux/speech/requirements.in -o linux/speech/requirements.txt
+onnx-asr==0.13.0
+kokoro-onnx==0.6.1
+onnxruntime==1.32.0
+starlette==1.10.0
+uvicorn==0.57.0
+python-multipart==0.0.34
+numpy==2.5.5

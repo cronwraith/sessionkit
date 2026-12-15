@@ -1,0 +1,11 @@
+# The family sdists the Linux patches are written against, one per line:
+#   name  version  sha256  url
+# build-patched.sh fetches each one, checks the sha256, applies
+# linux/patches/<name>-<version>/*.patch in name order and builds a wheel.
+# The version never changes: the pager compares the version of every `pager`
+# it finds, and a patched wheel must stand in for the PyPI one exactly.
+# Values are PyPI's own (https://pypi.org/pypi/<name>/<version>/json).
+sessionmail	0.4.0	964655c55f5cb106a4212bb21221e1d3d60afc94951aeebea0d3bd103a233f55	https://files.pythonhosted.org/packages/ed/da/8706ac8d5f2f0836c8c4a12dd2f015628bddab2543125b0817a70c2d0a99/sessionmail-0.4.0.tar.gz
+sessiontools	0.4.0	f8b4fe7dff64479e3f9dc70eaa41e2546fb6ce9c03da98407223c1a6100b0d0c	https://files.pythonhosted.org/packages/d8/64/7082c2a1e1ac24fb028cfca51ac890ae9f0d2c8f8c09529a0e9404271f39/sessiontools-0.4.0.tar.gz
+sessionphone	0.4.0	2a0e6157e2e5098779da0ef74c7e6478f62ce1a4caccd7157098ac1a873e6861	https://files.pythonhosted.org/packages/df/00/1fca63d0d014752005e5e57b7b1ca36b868c368ef4d4907ce666ece5d2f7/sessionphone-0.4.0.tar.gz
+sessionvoice	0.4.0	52c1948f6b106d7a87098bf5706f2d2352fc6908bae2dd6d2ac3cc10c4b4f847	https://files.pythonhosted.org/packages/00/4a/d839d6ce21e978d395491e52cc553fb49e29fde5d1f075b6aefee1a2d616/sessionvoice-0.4.0.tar.gz

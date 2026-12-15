@@ -1,0 +1,29 @@
+--- a/src/sessionphone/service.py
++++ b/src/sessionphone/service.py
+@@ -258,9 +258,11 @@
+ 
+ 
+ def launchd() -> bool:
+-    """Can this host run the bot's launchd job? macOS, with `launchctl` on
+-    PATH, where _launchctl runs it from."""
+-    return sys.platform == "darwin" and shutil.which("launchctl") is not None
++    """Can this host run the bot's launchd job? macOS or Linux, with
++    `launchctl` on PATH, where _launchctl runs it from. On Linux that is the
++    port's shim, which runs the job under its own supervisor."""
++    return (sys.platform == "darwin" or sys.platform.startswith("linux")) \
++        and shutil.which("launchctl") is not None
+ 
+ 
+ def need_launchd(verb: str) -> None:
+@@ -269,9 +271,9 @@
+     the way that works there: the bot in the foreground, `bot run`."""
+     if launchd():
+         return
+-    if sys.platform != "darwin":
++    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+         raise NoLaunchd(f"sessionphone {verb}: macOS only (launchd). "
+-                        "On Linux, run the bot with `sessionphone bot run`.")
++                        "Elsewhere, run the bot with `sessionphone bot run`.")
+     raise NoLaunchd(f"sessionphone {verb}: launchctl is not on PATH (macOS keeps it in /bin). "
+                     "Put /bin on PATH, or run the bot with `sessionphone bot run`.")
+ 
