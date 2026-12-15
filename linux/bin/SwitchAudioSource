@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SwitchAudioSource for Linux: the three questions the kit asks of the macOS tool.
+#
+#   SwitchAudioSource -c -t input|output       the current device
+#   SwitchAudioSource -a -t input|output       every device, one per line
+#   SwitchAudioSource -s NAME -t input|output  make NAME the current device
+#
+# The ears' keeper asks the first two when its device watcher is not up, and
+# the Settings page lists devices with the second. On Linux the kit knows one
+# device each way, `default`: the name PortAudio gives the sound server's own
+# choice of microphone and speaker (PipeWire or PulseAudio). So this prints
+# `default`, and a set to `default` succeeds. Any other name is refused: pick
+# the device in the system's sound settings, and `default` follows it.
+#
+# Exit: 0 answered, 1 a name that is not `default`, 64 usage.
+
+set -u
+
+mode=""
+name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) mode="all"; shift ;;
+    -c) mode="current"; shift ;;
+    -s) [ $# -ge 2 ] || { echo "SwitchAudioSource: -s needs a device name" >&2; exit 64; }
+        mode="set"; name="$2"; shift 2 ;;
+    -t|-f|-i|-u) [ $# -ge 2 ] || { echo "SwitchAudioSource: $1 needs a value" >&2; exit 64; }
+        shift 2 ;;
+    -n|-m) shift ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "SwitchAudioSource: unknown option $1" >&2; exit 64 ;;
+  esac
+done
+
+case "$mode" in
+  all|current) echo default ;;
+  set)
+    if [ "$name" = default ]; then
+      echo "output audio device set to \"default\""
+    else
+      echo "SwitchAudioSource: no device named \"$name\" here: on Linux the kit uses \"default\", which follows the system's sound settings" >&2
+      exit 1
+    fi ;;
+  *) echo "usage: SwitchAudioSource -c|-a|-s NAME [-t input|output]" >&2; exit 64 ;;
+esac

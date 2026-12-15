@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# afplay for Linux: play one sound file and return when it has finished.
+#
+#   afplay FILE
+#
+# The kit plays its busy and done sounds with macOS's afplay. This tries the
+# players a Linux desktop has, in order, until one plays the file: pw-play
+# (PipeWire), paplay (PulseAudio), ffplay (ffmpeg: any format), aplay (ALSA:
+# WAV only). afplay's own options (-v, -t, -r, -q, -d) are accepted and
+# ignored, but for -v VOLUME, which pw-play, paplay and ffplay are given.
+#
+# Exit: 0 played, 1 no player could play it, 2 no such file, 64 usage.
+
+set -u
+
+file=""
+volume=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -v|--volume) [ $# -ge 2 ] || { echo "afplay: $1 needs a value" >&2; exit 64; }
+        volume="$2"; shift 2 ;;
+    -t|--time|-r|--rate|-q|--rQuality) [ $# -ge 2 ] || { echo "afplay: $1 needs a value" >&2; exit 64; }
+        shift 2 ;;
+    -d|--debug) shift ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "afplay: unknown option $1" >&2; exit 64 ;;
+    *) [ -z "$file" ] || { echo "usage: afplay FILE" >&2; exit 64; }
+        file="$1"; shift ;;
+  esac
+done
+[ -n "$file" ] || { echo "usage: afplay FILE" >&2; exit 64; }
+[ -f "$file" ] || { echo "afplay: $file: no such file" >&2; exit 2; }
+
+# afplay's volume is a factor (1 is the file's own level); so is pw-play's.
+# paplay wants 0-65536, ffplay 0-100.
+scaled() { awk -v v="$volume" -v k="$1" 'BEGIN { x = v * k; if (x < 0) x = 0; printf "%d", x }'; }
+
+if command -v pw-play >/dev/null 2>&1; then
+  if [ -n "$volume" ]; then pw-play --volume "$volume" "$file" 2>/dev/null && exit 0
+  else pw-play "$file" 2>/dev/null && exit 0; fi
+fi
+if command -v paplay >/dev/null 2>&1; then
+  if [ -n "$volume" ]; then paplay --volume "$(scaled 65536)" "$file" 2>/dev/null && exit 0
+  else paplay "$file" 2>/dev/null && exit 0; fi
+fi
+if command -v ffplay >/dev/null 2>&1; then
+  if [ -n "$volume" ]; then
+    ffplay -nodisp -autoexit -loglevel quiet -volume "$(scaled 100)" "$file" </dev/null >/dev/null 2>&1 && exit 0
+  else
+    ffplay -nodisp -autoexit -loglevel quiet "$file" </dev/null >/dev/null 2>&1 && exit 0
+  fi
+fi
+if command -v aplay >/dev/null 2>&1; then
+  aplay -q "$file" 2>/dev/null && exit 0
+fi
+echo "afplay: nothing here could play $file (tried pw-play, paplay, ffplay, aplay)" >&2
+exit 1

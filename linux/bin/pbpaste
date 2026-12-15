@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# pbpaste for Linux: the clipboard to standard output.
+#
+# The sidebar's "Read Clipboard" item reads macOS's pbpaste. This asks the
+# first clipboard that is here: wl-paste (Wayland), xclip or xsel (X11), and
+# inside tmux with none of those, tmux's own paste buffer.
+#
+# Exit: 0 printed (an empty clipboard prints nothing), 1 no clipboard to read.
+
+set -u
+
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then
+  wl-paste --no-newline 2>/dev/null
+  exit 0
+fi
+if [ -n "${DISPLAY:-}" ]; then
+  if command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -out 2>/dev/null; exit 0; fi
+  if command -v xsel >/dev/null 2>&1; then xsel --clipboard --output 2>/dev/null; exit 0; fi
+fi
+if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
+  tmux save-buffer - 2>/dev/null
+  exit 0
+fi
+echo "pbpaste: no clipboard here (no wl-paste on Wayland, no xclip or xsel on X11, and not inside tmux)" >&2
+exit 1
